@@ -6,11 +6,6 @@ table implementation. Install the core package separately.
 
 ## Install
 
-> Release status (2026-12-11): `vuetable-dnd` 1.0.0 is not yet published.
-> It requires `vuetable-next` 1.3.0 or a compatible later version, but 1.3.0
-> is not yet available on npm (only 1.2.0 is published). The installation
-> command below is for use after both releases are available.
-
 ```sh
 npm install vuetable-next@^1.3.0 vuetable-dnd sortablejs@^1.15.7
 ```
