@@ -81,8 +81,10 @@ grouped or merged-span states can block dragging; `canDrag` and `columnCanDrag`
 restrict eligibility. Sorted rows are blocked by default. Opt into
 `sortedRowDrag: "manual-on-drop"` (wrapper: `sorted-row-drag="manual-on-drop"`)
 only when the app can accept the new row order and clear sorting on drop.
-For controlled sorting, handle the core `update:sortOrder` event as well as
-the row reorder event. Header handles use the core table CSS configuration,
+For controlled sorting, bind `sortOrder` explicitly and accept `event.rows` and
+`event.nextSortOrder` together in the `reorder` handler. For a sorted drop, the
+wrapper emits `reorder` without a separate `update:rows` event so the owner can
+apply both values atomically. Header handles use the core table CSS configuration,
 including `handleIcon`, `columnDragIcon` and `columnDragPosition`.
 
 ## Build and test

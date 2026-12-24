@@ -1,6 +1,21 @@
 interface Point { x: number; y: number; }
 interface Candidate { index: number; left: number; top: number; width: number; height: number; }
 
+const clips = (overflow: string) => /auto|scroll|hidden|clip/.test(overflow);
+
+function appliesContainment ({ contain, containerType, contentVisibility }: CSSStyleDeclaration) {
+  return !!contain && contain !== "none" || /\bsize\b/.test(containerType || "") || !!contentVisibility && contentVisibility !== "visible";
+}
+
+function scrollsViewport (element: HTMLElement, ownerWindow: Window) {
+  const { body, documentElement: root } = element.ownerDocument;
+  if (element === root) return true;
+  if (element !== body || body.parentElement !== root) return false;
+  const rootStyle = ownerWindow.getComputedStyle(root);
+  if (clips(rootStyle.overflowX || rootStyle.overflow) || clips(rootStyle.overflowY || rootStyle.overflow)) return false;
+  return !appliesContainment(rootStyle) && !appliesContainment(ownerWindow.getComputedStyle(body));
+}
+
 function visibleBounds (element: HTMLElement) {
   const ownerWindow = element.ownerDocument.defaultView;
   if (!ownerWindow) return null;
@@ -10,9 +25,9 @@ function visibleBounds (element: HTMLElement) {
     const style = ownerWindow.getComputedStyle(ancestor);
     if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return null;
     if (ancestor === element) continue;
-    const horizontal = /auto|scroll|hidden|clip/.test(style.overflowX || style.overflow);
-    const vertical = /auto|scroll|hidden|clip/.test(style.overflowY || style.overflow);
-    if (!horizontal && !vertical) continue;
+    const horizontal = clips(style.overflowX || style.overflow);
+    const vertical = clips(style.overflowY || style.overflow);
+    if (!horizontal && !vertical || scrollsViewport(ancestor, ownerWindow)) continue;
     const clip = ancestor.getBoundingClientRect();
     const left = clip.left + ancestor.clientLeft;
     const top = clip.top + ancestor.clientTop;
@@ -56,11 +71,12 @@ export function columnInsertionCandidate (root: HTMLElement, header: HTMLElement
   const headerCell = cells[related].getBoundingClientRect();
   if (point.x < headerCell.left || point.x > headerCell.right || point.x < headerBounds.left || point.x > headerBounds.right) return null;
   const oldIndex = cells.indexOf(item);
-  const displacement = point.x - source.pointerX;
+  const travel = point.x - source.pointerX;
+  const displacement = source.left + travel - item.getBoundingClientRect().left;
   const sourceWidth = source.right - source.left;
   if (oldIndex < 0 || !Number.isFinite(displacement) || sourceWidth <= 0 || displacement === 0) return null;
   const direction = displacement > 0 ? 1 : -1;
-  const leading = (direction > 0 ? source.right : source.left) + displacement;
+  const leading = (direction > 0 ? source.right : source.left) + travel;
   let index = oldIndex;
   for (let neighbour = oldIndex + direction; neighbour >= source.firstIndex && neighbour <= source.lastIndex; neighbour += direction) {
     const bounds = cells[neighbour].getBoundingClientRect();
@@ -92,11 +108,12 @@ export function insertionCandidate (root: HTMLElement, cells: HTMLElement[], ite
       point.x < bounds.left || point.x > bounds.right || point.y < bounds.top || point.y > bounds.bottom ||
       point.x < rowBounds.left || point.x > rowBounds.right || point.y < rowBounds.top || point.y > rowBounds.bottom) return null;
     const oldIndex = cells.indexOf(item);
-    const displacement = point.y - source.pointerY;
+    const travel = point.y - source.pointerY;
+    const displacement = source.top + travel - item.getBoundingClientRect().top;
     const sourceHeight = source.bottom - source.top;
     if (oldIndex < 0 || !Number.isFinite(displacement) || sourceHeight <= 0 || displacement === 0) return null;
     const direction = displacement > 0 ? 1 : -1;
-    const leading = (direction > 0 ? source.bottom : source.top) + displacement;
+    const leading = (direction > 0 ? source.bottom : source.top) + travel;
     let index = oldIndex;
     for (let neighbour = oldIndex + direction; neighbour >= 0 && neighbour < cells.length; neighbour += direction) {
       const bounds = rectangles[neighbour];

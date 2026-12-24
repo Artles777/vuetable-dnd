@@ -136,6 +136,9 @@ describe("seeded mounted DnD reference models", () => {
       return () => h(Vuetable, { ref: table, apiMode: false, data: rows.value, fields: ["__handle", "__checkbox", "label"], sortOrder: sortOrder.value,
         detailRowComponent });
     } }), { attachTo: document.body });
+    const control = ref<any>(null);
+    mount(defineComponent({ setup: () => () => h(Vuetable, { ref: control, apiMode: false, data: rows.value, fields: ["__checkbox", "label"], detailRowComponent }) }));
+    let coreRetainsRemovedDetails: boolean | undefined;
     await flushPromises();
 
     async function attempt (from: number, to: number, accepted: boolean, viaKeyboard = false, allowed = true) {
@@ -172,11 +175,17 @@ describe("seeded mounted DnD reference models", () => {
             rows.value = records([], ++revision);
           }
           rows.value = records(expected, ++revision);
+          await flushPromises();
+          const removedDetails = [...details].filter(id => !expected.includes(id));
+          if (removedDetails.length) coreRetainsRemovedDetails ??= control.value.isVisibleDetailRow(removedDetails[0]);
+          if (coreRetainsRemovedDetails === false) removedDetails.forEach(id => details.delete(id));
         } else if (action === "selection" || action === "detail") {
           const id = expected[from];
           const model = action === "selection" ? selected : details;
-          if (action === "selection") table.value[model.has(id) ? "unselectId" : "selectId"](id);
-          else table.value.toggleDetailRow(id);
+          for (const target of [table.value, control.value]) {
+            if (action === "selection") target[model.has(id) ? "unselectId" : "selectId"](id);
+            else target.toggleDetailRow(id);
+          }
           if (model.has(id)) model.delete(id);
           else model.add(id);
         } else if (action === "disabled" || action === "loading" || action === "sorted") {
@@ -208,6 +217,8 @@ describe("seeded mounted DnD reference models", () => {
         for (const id of rowIds) {
           expect(table.value.isSelectedRow(id), label).toBe(selected.has(id));
           expect(table.value.isVisibleDetailRow(id), label).toBe(details.has(id));
+          expect(control.value.isSelectedRow(id), `core-only ${label}`).toBe(selected.has(id));
+          expect(control.value.isVisibleDetailRow(id), `core-only ${label}`).toBe(details.has(id));
         }
         expect(controller.ready.value, label).toBe(true);
         expect(controller.error.value, label).toBeNull();

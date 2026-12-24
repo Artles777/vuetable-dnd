@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { h, render } from "vue";
 import { createColumnPreview } from "../src/dnd/columnPreview";
 
 const previews: ReturnType<typeof createColumnPreview>[] = [];
@@ -48,6 +49,73 @@ afterEach(() => {
 });
 
 describe("column drag preview", () => {
+  const svgNamespace = "http://www.w3.org/2000/svg";
+  const xlinkNamespace = "http://www.w3.org/1999/xlink";
+
+  it("COL2 copies Vue-rendered SVG namespace attributes exactly", () => {
+    const state = fixture();
+    render(h("svg", { xmlns: svgNamespace, "xmlns:xlink": xlinkNamespace, "xml:space": "preserve", "xml:lang": "en", viewBox: "0 0 8 8", "xlink:title": "Trend" }, [
+      h("path", { d: "M0 0h8" }),
+      h("a", { "xlink:href": "javascript:alert(1)" }, [h("text", "Open")])
+    ]), state.cells[0]);
+    const source = state.cells[0].querySelector("svg")!;
+    const names = ["xmlns", "xmlns:xlink", "xml:space", "xml:lang", "viewBox", "xlink:title"];
+    names.forEach(name => expect(source.hasAttribute(name), name).toBe(true));
+    const before = source.outerHTML;
+    expect(() => state.preview.start()).not.toThrow();
+    const copy = overlay()!.querySelector("svg")!;
+    const describeAttribute = (element: Element, name: string) => {
+      const attribute = element.getAttributeNode(name)!;
+      return [attribute.namespaceURI, attribute.prefix, attribute.localName, attribute.value];
+    };
+    names.forEach(name => expect(describeAttribute(copy, name), name).toEqual(describeAttribute(source, name)));
+    expect(copy.namespaceURI).toBe(svgNamespace);
+    expect(copy.querySelector("path")?.getAttribute("d")).toBe("M0 0h8");
+    expect(Array.from(copy.querySelector("a")!.attributes).some(attribute => /href/i.test(attribute.name))).toBe(false);
+    expect(source.outerHTML).toBe(before);
+    render(null, state.cells[0]);
+  });
+
+  it("COL2 copies parser-only v-html attribute names while filtering prefixed identity and URL attributes", () => {
+    const state = fixture();
+    render(h("div", { innerHTML: `<span class="raw" @click="run" [value]="x" data-kept="yes" xml:id="duplicate">Raw</span>
+      <svg xmlns="${svgNamespace}" xmlns:xlink="${xlinkNamespace}" xml:lang="en"><a xlink:href="javascript:alert(1)" onclick="alert(1)"><path d="M0 0h8"/></a></svg>` }), state.cells[0]);
+    const link = state.cells[0].querySelector("a")!;
+    link.setAttributeNS(xlinkNamespace, "alias:href", "javascript:alert(2)");
+    expect(Array.from(link.attributes).some(attribute => attribute.localName === "href")).toBe(true);
+    expect(() => state.preview.start()).not.toThrow();
+    const raw = overlay()!.querySelector(".raw")!;
+    expect(raw.getAttribute("@click")).toBe("run");
+    expect(raw.getAttribute("[value]")).toBe("x");
+    expect(raw.getAttribute("data-kept")).toBe("yes");
+    expect(raw.hasAttribute("xml:id")).toBe(false);
+    expect(overlay()!.querySelector("svg")!.getAttribute("xml:lang")).toBe("en");
+    overlay()!.querySelectorAll("*").forEach(element => Array.from(element.attributes).forEach(attribute => {
+      expect(attribute.value).not.toMatch(/javascript:/i);
+      expect(attribute.localName).not.toMatch(/^(href|on.*)$/i);
+    }));
+    render(null, state.cells[0]);
+  });
+
+  it.each(["hidden", "collapse"])("COL5 keeps visibility:%s cells in their layout slot", visibility => {
+    const state = fixture();
+    const body = state.bodyWrapper.querySelector("tbody")!;
+    (body.rows[0].cells[0] as HTMLElement).style.visibility = visibility;
+    (state.header.previousElementSibling as HTMLElement).style.visibility = visibility;
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue oneValue two42");
+    expect(overlay()?.querySelectorAll(":scope > .vuetable-column-drag-preview-fragment")).toHaveLength(4);
+  });
+
+  it.each(["hidden", "collapse", "none"])("COL5 does not paint a selected cell that is %s", state => {
+    const current = fixture();
+    if (state === "none") current.cells[0].style.display = "none";
+    else current.cells[0].style.visibility = state;
+    current.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue two42");
+    expect(overlay()?.querySelectorAll(":scope > .vuetable-column-drag-preview-fragment")).toHaveLength(3);
+  });
+
   it("elevates the clipped copies with a separate backing frame and explicit drop feedback", () => {
     const state = fixture();
     const original = state.root.innerHTML;
@@ -355,5 +423,113 @@ describe("column drag preview", () => {
     next.stop();
     next.start();
     expect(overlay()).toBeNull();
+  });
+});
+
+describe("viewport-propagated overflow", () => {
+  afterEach(() => {
+    document.documentElement.removeAttribute("style");
+    document.body.removeAttribute("style");
+  });
+
+  function scrolledPage (scrolled: number) {
+    const state = fixture();
+    rectangle(document.documentElement, 0, -scrolled, 1000, 3000);
+    vi.spyOn(document.documentElement, "clientHeight", "get").mockReturnValue(768);
+    rectangle(document.body, 0, -scrolled, 1000, 768);
+    return state;
+  }
+
+  function contain (target: Element, property = "contain", value = "paint") {
+    const native = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation(element => {
+      const style = native(element);
+      if (element === target) Object.defineProperty(style, property, { configurable: true, value });
+      return style;
+    });
+  }
+
+  const fragments = () => Array.from(overlay()!.querySelectorAll<HTMLElement>(":scope > .vuetable-column-drag-preview-fragment"));
+  const complete = "SecondValue oneValue two42";
+
+  it.each((["documentElement", "body"] as const).flatMap(owner => ["auto", "scroll", "hidden"].map(overflow => ({ owner, overflow }))))("does not clip against a scrolled $owner whose $overflow overflow belongs to the viewport", ({ owner, overflow }) => {
+    const state = scrolledPage(1000);
+    document[owner].style.overflow = overflow;
+    state.preview.start();
+    expect(overlay()?.textContent).toBe(complete);
+    expect(fragments().map(fragment => [fragment.style.top, fragment.style.height])).toEqual([["50px", "30px"], ["80px", "30px"], ["110px", "30px"], ["140px", "30px"]]);
+  });
+
+  it("keeps the preview painted while the page scrolls during a drag", () => {
+    const state = scrolledPage(0);
+    document.documentElement.style.overflowY = "scroll";
+    state.preview.start();
+    expect(overlay()?.textContent).toBe(complete);
+    rectangle(document.documentElement, 0, -1000, 1000, 3000);
+    rectangle(document.body, 0, -1000, 1000, 768);
+    document.dispatchEvent(new Event("scroll"));
+    expect(overlay()?.textContent).toBe(complete);
+  });
+
+  it("still clips to the viewport itself", () => {
+    const state = scrolledPage(1000);
+    document.documentElement.style.overflow = "auto";
+    rectangle(state.cells[1], 120, window.innerHeight - 10, 100, 30);
+    rectangle(state.cells[2], 120, window.innerHeight + 10, 100, 30);
+    rectangle(state.bodyWrapper, 20, 80, 240, 3000);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue oneValue two");
+    expect(fragments()[2].style.height).toBe("10px");
+  });
+
+  it.each(["overflowX", "overflowY"] as const)("clips to a body that keeps its own scrollport because the root sets %s", axis => {
+    const state = scrolledPage(1000);
+    document.documentElement.style[axis] = "hidden";
+    document.body.style.overflow = "auto";
+    rectangle(document.body, 0, 0, 1000, 100);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue one");
+    expect(fragments()[1].style.height).toBe("20px");
+  });
+
+  it.each(["documentElement", "body"] as const)("clips to the body when containment on %s stops propagation", owner => {
+    const state = scrolledPage(1000);
+    document.body.style.overflow = "auto";
+    contain(document[owner]);
+    rectangle(document.body, 0, 0, 1000, 100);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue one");
+    expect(fragments()[1].style.height).toBe("20px");
+  });
+
+  it.each((["documentElement", "body"] as const).flatMap(owner => [
+    ["containerType", "inline-size"], ["containerType", "size"], ["containerType", "inline-size scroll-state"], ["contentVisibility", "auto"]
+  ].map(([property, value]) => ({ owner, property, value }))))("DND-REV-001 clips to the body when $property $value on $owner contains it implicitly", ({ owner, property, value }) => {
+    const state = scrolledPage(1000);
+    document.body.style.overflow = "auto";
+    contain(document[owner], property, value);
+    rectangle(document.body, 0, 0, 1000, 85);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue one");
+    expect(fragments().map(fragment => [fragment.style.top, fragment.style.height])).toEqual([["50px", "30px"], ["80px", "5px"]]);
+  });
+
+  it.each((["documentElement", "body"] as const).flatMap(owner => [
+    ["containerType", "normal"], ["containerType", "scroll-state"], ["contentVisibility", "visible"]
+  ].map(([property, value]) => ({ owner, property, value }))))("DND-REV-001 keeps body overflow on the viewport for $property $value on $owner", ({ owner, property, value }) => {
+    const state = scrolledPage(1000);
+    document.body.style.overflow = "auto";
+    contain(document[owner], property, value);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe(complete);
+  });
+
+  it.each(["documentElement", "body"] as const)("keeps nested scrollports as clips beneath a propagating %s", owner => {
+    const state = scrolledPage(1000);
+    document[owner].style.overflow = "auto";
+    rectangle(state.bodyWrapper, 20, 95, 240, 30);
+    state.preview.start();
+    expect(overlay()?.textContent).toBe("SecondValue oneValue two");
+    expect(fragments().slice(1).map(fragment => [fragment.style.top, fragment.style.height])).toEqual([["95px", "15px"], ["110px", "15px"]]);
   });
 });

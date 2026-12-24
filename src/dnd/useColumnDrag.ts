@@ -1,4 +1,4 @@
-import { nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdated, readonly, ref, toRaw, watch } from "vue-demi";
+import { isVue2, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdated, readonly, ref, toRaw, watch } from "vue-demi";
 import { captureDragSource, chooseDragSource, destroyDragDriver, onDriverDestroy, releaseDragSource } from "./driverLifecycle";
 import { columnInsertionCandidate, trackInsertion } from "./insertionGesture";
 import { decorateHandleContent } from "./handleContent";
@@ -106,6 +106,22 @@ function serviceField (name: string, prefix: string) {
   return name === `${prefix}handle` || name === `${prefix}checkbox`;
 }
 
+function movableField (field: Record<string, any>, prefix: string) {
+  return field.fixed !== "left" && field.fixed !== "right" && !serviceField(field.name, prefix);
+}
+
+const fallbackClass = "vuetable-column-drag-fallback";
+const departureEvents = ["focusin", "pointerdown"];
+
+function watchDeparture (ownerDocument: Document, listener: (event: Event) => void) {
+  departureEvents.forEach(name => ownerDocument.addEventListener(name, listener, true));
+  return () => departureEvents.forEach(name => ownerDocument.removeEventListener(name, listener, true));
+}
+
+function sameOrder (left: string[], right: string[]) {
+  return left.length === right.length && left.every((identity, index) => identity === right[index]);
+}
+
 function captureValues (values: unknown[]) {
   const captured: unknown[] = [];
   const seen = new Set<object>();
@@ -132,6 +148,8 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
   let disposed = false;
   let generation = 0;
   let queued = false;
+  let invalidated = false;
+  let pickup: HTMLElement | null = null;
   let driver: Driver | undefined;
   let driverLifecycle: { document: Document; stop: () => void } | undefined;
   let constructor: DriverConstructor | undefined;
@@ -142,9 +160,12 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
   let callbackError: Error | null = null;
   let iconError: Error | null = null;
   let header: HTMLElement | null = null;
+  let observedHeader: HTMLElement | null = null;
+  let stopHeaderObservation: (() => void) | undefined;
   let eventRoot: Element | null = null;
   let handles: Handle[] = [];
-  let focusIdentity: string | null = null;
+  let focusedColumn: { identity: string; stop: () => void } | null = null;
+  let awaitedMove: { identity: string; previous: string[]; order: string[]; stop: () => void } | null = null;
   let transaction: {
     driver: Driver;
     root: Element;
@@ -191,8 +212,83 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     return Array.from(target.children).filter(cell => !cell.classList.contains("vuetable-th-gutter")) as HTMLElement[];
   }
 
+  function sameMembers (target: HTMLElement, nodes: Node[]) {
+    const present = Array.from(target.childNodes).filter(node => !(node as Element).classList?.contains(fallbackClass) || nodes.includes(node));
+    return present.length === nodes.length && present.every(node => nodes.includes(node));
+  }
+
+  function sourceLost () {
+    const item = transaction?.item || pickup;
+    if (!item) return false;
+    return item.parentNode !== header || !handles.some(handle => handle.cell === item && handle.button.parentNode === item) ||
+      !!transaction && !sameMembers(transaction.header, transaction.nodes);
+  }
+
+  function observeHeader (target: HTMLElement | null) {
+    if (observedHeader === target) return;
+    stopHeaderObservation?.();
+    stopHeaderObservation = undefined;
+    observedHeader = target;
+    if (!target) return;
+    const rendering = () => { if (!disposed && observedHeader === target) rememberFocus(); };
+    const rendered = () => {
+      if (disposed || observedHeader !== target) return;
+      if (sourceLost()) destroyDriver();
+      schedule();
+    };
+    const instance = tableRef.value as any;
+    if (isVue2) {
+      const findOwner = (owner: any): any => {
+        for (const child of owner?.$children || []) {
+          const found = findOwner(child) || (child.$el === target ? child : null);
+          if (found) return found;
+        }
+        return null;
+      };
+      const owner = findOwner(instance);
+      owner?.$on("hook:beforeUpdate", rendering);
+      owner?.$on("hook:updated", rendered);
+      stopHeaderObservation = () => {
+        owner?.$off("hook:beforeUpdate", rendering);
+        owner?.$off("hook:updated", rendered);
+      };
+      return;
+    }
+    const findOwner = (node: any, owner: any): any => {
+      if (!node || typeof node !== "object") return null;
+      if (node.el === target && node.type === "tr") return owner;
+      if (node.component) return findOwner(node.component.subTree, node.component);
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          const found = findOwner(child, owner);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const owner = findOwner(instance?.$?.subTree, instance?.$);
+    if (!owner) return;
+    const beforeHooks = owner.bu ||= [];
+    const afterHooks = owner.u ||= [];
+    beforeHooks.push(rendering);
+    afterHooks.push(rendered);
+    stopHeaderObservation = () => {
+      for (const [hooks, callback] of [[beforeHooks, rendering], [afterHooks, rendered]]) {
+        const index = hooks.indexOf(callback);
+        if (index >= 0) hooks.splice(index, 1);
+      }
+    };
+  }
+
   function inactive (table: ColumnDragTable<Field>) {
     return !!(valueOf(options.disabled) || valueOf(options.loading) || table.loading || table.isLoading);
+  }
+
+  function reconcilable () {
+    const table = tableRef.value;
+    if (!table || !header || inactive(table) || table.bodySpansActive || table.tableContext?.bodySpansActive || findHeader() !== header) return false;
+    const prefix = (table.$props || table).fieldPrefix || "vuetable-field-";
+    return !!table.tableFields?.some(field => field.visible && movableField(field, prefix));
   }
 
   function context (allowInactive = false) {
@@ -255,7 +351,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     const prefix = props.fieldPrefix || "vuetable-field-";
     const entries: Entry[] = visible.map((field, index) => {
       const group = props.groupBy == null ? null : groupValue(Object.prototype.hasOwnProperty.call(field, props.groupBy) ? field[props.groupBy] : null);
-      const movable = field.fixed !== "left" && field.fixed !== "right" && !serviceField(field.name, prefix);
+      const movable = movableField(field, prefix);
       const effectiveIndex = order.indexOf(field.name);
       const hiddenBarrier = normalized.slice(previousEffectiveIndex + 1, effectiveIndex).some(candidate =>
         candidate.fixed === "left" || candidate.fixed === "right" || serviceField(candidate.name, prefix));
@@ -279,6 +375,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
   function destroyDriver () {
     generation++;
     ready.value = false;
+    pickup = null;
     const previous = driver;
     const lifecycle = driverLifecycle;
     driver = undefined;
@@ -295,8 +392,11 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     previous.dragImage.remove();
     previous.fallbackStyle.remove();
     previous.gesture.stop();
-    Array.from(previous.header.childNodes).forEach(node => { if (!previous.nodes.includes(node)) node.remove(); });
-    previous.nodes.forEach(node => previous.header.appendChild(node));
+    Array.from(previous.header.children).forEach(node => { if (node.classList.contains(fallbackClass) && !previous.nodes.includes(node)) node.remove(); });
+    const retained = previous.nodes.filter(node => node.parentNode === previous.header);
+    for (let index = retained.length - 2; index >= 0; index--) {
+      if (retained[index].compareDocumentPosition(retained[index + 1]) & Node.DOCUMENT_POSITION_PRECEDING) previous.header.insertBefore(retained[index], retained[index + 1]);
+    }
   }
 
   function cancel () {
@@ -305,7 +405,66 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     schedule();
   }
 
+  function focusedElement (ownerDocument: Document) {
+    let active = ownerDocument.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    return active;
+  }
+
+  function focusedGrip () {
+    return handles.find(handle => handle.button === focusedElement(handle.button.ownerDocument))?.button;
+  }
+
+  function forgetFocus () {
+    focusedColumn?.stop();
+    focusedColumn = null;
+  }
+
+  function forgetMove () {
+    awaitedMove?.stop();
+    awaitedMove = null;
+  }
+
+  function rememberFocus () {
+    const button = focusedGrip();
+    const identity = button?.getAttribute("data-column-identity");
+    if (!button || !identity) return;
+    forgetFocus();
+    focusedColumn = { identity, stop: watchDeparture(button.ownerDocument, forgetFocus) };
+  }
+
+  function awaitMove (identity: string, previous: string[], order: string[], ownerDocument: Document) {
+    forgetMove();
+    awaitedMove = { identity, previous, order, stop: watchDeparture(ownerDocument, event => {
+      if (event.type === "pointerdown" || focusedGrip()?.getAttribute("data-column-identity") !== identity) forgetMove();
+    }) };
+  }
+
+  function revealGrip (button: HTMLButtonElement) {
+    button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const headWrapper = button.closest(".vuetable-head-wrapper");
+    const bodyWrapper = headWrapper && Array.from(headWrapper.parentElement!.children).find(child => child.classList.contains("vuetable-body-wrapper"));
+    if (bodyWrapper) bodyWrapper.scrollLeft = headWrapper!.scrollLeft;
+  }
+
+  function restoreFocus (order: string[]) {
+    const accepted = !!awaitedMove && sameOrder(order, awaitedMove.order);
+    if (awaitedMove && !accepted && !sameOrder(order, awaitedMove.previous)) forgetMove();
+    const previous = focusedColumn;
+    const button = previous && handles.find(handle => handle.button.getAttribute("data-column-identity") === previous.identity)?.button;
+    const active = button && focusedElement(button.ownerDocument);
+    const departed = !!active && active !== button!.ownerDocument.body && !handles.some(handle => handle.button === active);
+    if (button?.disabled && !departed) return;
+    const reveal = accepted && awaitedMove?.identity === previous?.identity;
+    if (accepted) forgetMove();
+    forgetFocus();
+    if (!button || departed) return;
+    button.focus({ preventScroll: true });
+    if (reveal) revealGrip(button);
+  }
+
   function clearDecoration () {
+    rememberFocus();
     handles.forEach(handle => { handle.disposeIcon?.(); handle.removeListeners(); handle.button.remove(); });
     handles = [];
     iconError = null;
@@ -330,7 +489,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
       (!options.canDrag || options.canDrag(current.fields[source.effectiveIndex], source.effectiveIndex));
   }
 
-  function notify (current: NonNullable<ReturnType<typeof context>>, oldIndex: number, newIndex: number) {
+  function notify (current: NonNullable<ReturnType<typeof context>>, oldIndex: number, newIndex: number, keyboard = false) {
     if (oldIndex === newIndex || !permitted(current, oldIndex, newIndex)) return false;
     const entry = current.entries[oldIndex];
     const segment = current.entries.filter(candidate => candidate.segment === entry.segment);
@@ -344,20 +503,27 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
       fields[candidate.effectiveIndex] = current.fields[reordered[index].effectiveIndex];
       order[candidate.effectiveIndex] = reordered[index].identity;
     });
-    if (!current.controlled && current.table.setColumnOrder?.(order) !== true) return false;
+    if (keyboard) awaitMove(entry.identity, current.order, order.slice(), current.header.ownerDocument);
+    if (!current.controlled && current.table.setColumnOrder?.(order) !== true) {
+      if (keyboard) forgetMove();
+      return false;
+    }
     options.onReorder?.({ fields, order, oldIndex: entry.effectiveIndex, newIndex: current.entries[newIndex].effectiveIndex });
+    callbackError = null;
+    publishError();
     return true;
   }
 
-  function move (oldIndex: number, newIndex: number) {
+  function move (oldIndex: number, newIndex: number, keyboard = false) {
     if (disposed || !Number.isInteger(oldIndex) || !Number.isInteger(newIndex)) return false;
     cancel();
     const current = context();
     if (!current) return false;
-    return notify(current, current.entries.findIndex(entry => entry.effectiveIndex === oldIndex), current.entries.findIndex(entry => entry.effectiveIndex === newIndex));
+    return notify(current, current.entries.findIndex(entry => entry.effectiveIndex === oldIndex), current.entries.findIndex(entry => entry.effectiveIndex === newIndex), keyboard);
   }
 
   function decorate (current: NonNullable<ReturnType<typeof context>>) {
+    rememberFocus();
     const css = current.table.tableCss || {};
     const position = css.columnDragPosition === "right" ? "right" : "left";
     const value = css.columnDragIcon === undefined ? css.handleIcon : css.columnDragIcon;
@@ -391,8 +557,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
           const oldIndex = before.cells.indexOf(cell);
           const newIndex = oldIndex + (event.key === "ArrowLeft" ? -1 : 1);
           if (!permitted(before, oldIndex, newIndex)) return;
-          focusIdentity = before.entries[oldIndex].identity;
-          move(before.entries[oldIndex].effectiveIndex, before.entries[newIndex].effectiveIndex);
+          move(before.entries[oldIndex].effectiveIndex, before.entries[newIndex].effectiveIndex, true);
           schedule();
         };
         button.addEventListener("click", stopClick);
@@ -444,16 +609,18 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     });
     iconError = handles.find(handle => handle.iconError)?.iconError || null;
     publishError();
-    if (focusIdentity) {
-      const target = handles.find(handle => handle.button.getAttribute("data-column-identity") === focusIdentity);
-      target?.button.focus();
-      focusIdentity = null;
-    }
+    restoreFocus(current.order);
   }
 
   function bind () {
     if (disposed || !mounted || transaction) return;
-    const current = context(true);
+    observeHeader(findHeader());
+    let current: ReturnType<typeof context>;
+    try { current = context(true); } catch (failure) {
+      if (invalidated) destroyDriver();
+      throw failure;
+    }
+    invalidated = false;
     bindEvents(tableRef.value?.$el || null);
     if (!current || !current.entries.some(entry => entry.movable)) {
       destroyDriver();
@@ -492,14 +659,14 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     }
     if (driver) { ready.value = true; return; }
     const epoch = generation;
-    const valid = () => !disposed && generation === epoch;
+    const valid = () => !disposed && !invalidated && generation === epoch;
     const ownerDocument = current.header.ownerDocument;
     driverLifecycle = { document: ownerDocument, stop: onDriverDestroy(ownerDocument, requested => {
       if (transaction && transaction.driver !== requested) cancel();
     }) };
     driver = new constructor(current.header, {
       sort: false,
-      fallbackClass: "vuetable-column-drag-fallback",
+      fallbackClass,
       setData: (dataTransfer, item) => {
         try {
           dataTransfer.setData("Text", item.textContent || "");
@@ -517,20 +684,24 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
       fallbackTolerance: 4,
       preventOnFilter: false,
       filter: (event, item) => {
-        const current = context();
+        const current = valid() ? context() : null;
         const handle = event.target instanceof Element ? event.target.closest(".vuetable-column-drag-handle") : null;
         const index = current?.cells.indexOf(item) ?? -1;
-        const rejected = !valid() || !current || handle?.parentElement !== item || !permitted(current, index, index);
-        if (!rejected) captureDragSource(driver!, item, event);
+        const rejected = !current || handle?.parentElement !== item || !permitted(current, index, index);
+        if (!rejected) {
+          pickup = item;
+          captureDragSource(driver!, item, event);
+        }
         return rejected;
       },
       onChoose: ({ item, originalEvent }) => {
         if (!valid()) return;
+        pickup = null;
         const current = context();
         const index = current?.cells.indexOf(item) ?? -1;
         if (!current || !permitted(current, index, index)) return;
         eventRoot?.dispatchEvent(new CustomEvent("vuetable-dnd-start", { detail: { kind: "column" } }));
-        if (handles.some(handle => handle.cell === item && handle.button === document.activeElement)) focusIdentity = current.entries[index].identity;
+        rememberFocus();
         const preview = createColumnPreview(current.table.$el as HTMLElement, item);
         const sourceBounds = item.getBoundingClientRect();
         const segment = current.entries.filter(entry => entry.movable && entry.segment === current.entries[index].segment);
@@ -543,7 +714,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
         dragImage.style.cssText = "position:fixed;left:-10000px;top:-10000px;pointer-events:none;width:1px;height:1px";
         const fallbackStyle = ownerDocument.createElement("style");
         fallbackStyle.setAttribute("data-vuetable-column-drag-style", "");
-        fallbackStyle.textContent = ".vuetable-column-drag-fallback{visibility:hidden!important}";
+        fallbackStyle.textContent = `.${fallbackClass}{visibility:hidden!important}`;
         ownerDocument.body.appendChild(dragImage);
         ownerDocument.head.appendChild(fallbackStyle);
         transaction = { driver: driver!, root: current.table.$el!, header: current.header, nodes: Array.from(current.header.childNodes), cells: current.cells,
@@ -585,10 +756,11 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
           const ordered = leafCells(previous.header);
           const oldIndex = previous.cells.indexOf(item);
           const newIndex = previous.gesture.finish(originalEvent);
-          const validOrder = previous.item === item && ordered.length === previous.cells.length && ordered.every((cell, index) => cell === previous.cells[index]);
+          const validOrder = previous.item === item && sameMembers(previous.header, previous.nodes) &&
+            ordered.length === previous.cells.length && ordered.every((cell, index) => cell === previous.cells[index]);
           restore();
-          const current = context();
-          const accepted = current && valid() && validOrder && previous.root === current.table.$el && previous.header === current.header &&
+          const current = validOrder ? context() : null;
+          const accepted = current && valid() && previous.root === current.table.$el && previous.header === current.header &&
             previous.order.length === current.order.length && previous.order.every((identity, index) => identity === current.order[index]) &&
             previous.snapshot.length === current.snapshot.length && previous.snapshot.every((value, index) => Object.is(value, current.snapshot[index]));
           if (accepted && newIndex !== null) notify(current, oldIndex, newIndex);
@@ -618,7 +790,15 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     schedule();
   }
 
-  watch(() => tableRef.value, () => { cancel(); destroyDriver(); clearDecoration(); header = null; bindEvents(null); schedule(); }, { flush: "sync" });
+  function invalidate () {
+    retryDriver = true;
+    invalidated = true;
+    cancel();
+    if (pickup || !reconcilable()) destroyDriver();
+    schedule();
+  }
+
+  watch(() => tableRef.value, () => { cancel(); destroyDriver(); clearDecoration(); forgetFocus(); forgetMove(); header = null; observeHeader(null); bindEvents(null); schedule(); }, { flush: "sync" });
   watch(() => tableRef.value?.$el, refresh, { deep: false, flush: "sync" });
   watch(() => {
     const table = tableRef.value;
@@ -632,13 +812,13 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
       table?.tableCss?.columnDragIcon, table?.tableCss?.columnDragPosition, table?.tableCss?.handleIcon, table?.tableCss?.renderIcon,
       table && "setColumnOrder" in table ? table.setColumnOrder : undefined,
       valueOf(options.disabled), valueOf(options.loading), normalized?.map((field, index) => {
-        const original = Array.isArray(source) ? source.find((definition: Field) => {
+        const original: Field | undefined = Array.isArray(source) ? source.find((definition: Field) => {
           const name = typeof definition === "string" ? definition : (definition as Record<string, unknown>)?.name;
           return typeof name === "string" && name.replace("__", props?.fieldPrefix || "vuetable-field-") === field.name;
-        }) : field;
-        return options.canDrag?.(original, index);
+        }) : field as Field;
+        return original !== undefined && options.canDrag?.(original, index);
       })];
-  }, refresh, { deep: true, flush: "sync" });
+  }, invalidate, { deep: true, flush: "sync" });
   onMounted(() => { mounted = true; schedule(); });
   onBeforeUpdate(cancel);
   onUpdated(schedule);
@@ -647,7 +827,10 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     cancel();
     destroyDriver();
     clearDecoration();
+    forgetFocus();
+    forgetMove();
     bindEvents(null);
+    observeHeader(null);
     header = null;
   });
   return { cancel, refresh, move, ready: readonly(ready), error: readonly(error) };

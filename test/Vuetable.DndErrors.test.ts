@@ -179,6 +179,7 @@ describe("DND02 real Sortable callback cleanup", () => {
     state.onReorder.mockImplementation(() => {});
     expect(() => drop()).not.toThrow();
     expect(state.onReorder).toHaveBeenCalledTimes(3);
+    if (kind === "column") expect(state.controller.error.value).toBeNull();
     expect(Sortable.active).toBeNull();
     expect(Sortable.dragged).toBeNull();
     state.onReorder.mockImplementation(() => { throw ownerError; });

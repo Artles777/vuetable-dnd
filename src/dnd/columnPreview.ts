@@ -1,6 +1,10 @@
 interface Point { x: number; y: number; }
 interface Bounds { left: number; top: number; right: number; bottom: number; }
 
+function appliesContainment ({ contain, containerType, contentVisibility }: CSSStyleDeclaration) {
+  return !!contain && contain !== "none" || /\bsize\b/.test(containerType || "") || !!contentVisibility && contentVisibility !== "visible";
+}
+
 export function createColumnPreview (root: HTMLElement, header: HTMLElement, startPoint?: Point) {
   const ownerDocument = root.ownerDocument;
   const ownerWindow = ownerDocument.defaultView;
@@ -27,7 +31,8 @@ export function createColumnPreview (root: HTMLElement, header: HTMLElement, sta
   }
 
   function cells (row: Element) {
-    return Array.from(row.children).filter(cell => cell.matches("th, td") && !cell.classList.contains("vuetable-th-gutter") && visible(cell)) as HTMLTableCellElement[];
+    return Array.from(row.children).filter(cell => cell.matches("th, td") && !cell.classList.contains("vuetable-th-gutter") &&
+      ownerWindow!.getComputedStyle(cell).display !== "none") as HTMLTableCellElement[];
   }
 
   function tables () {
@@ -65,14 +70,26 @@ export function createColumnPreview (root: HTMLElement, header: HTMLElement, sta
     return selected;
   }
 
+  function scrollable (style: CSSStyleDeclaration) {
+    const pattern = /auto|scroll|hidden|clip/;
+    return { horizontal: pattern.test(style.overflowX || style.overflow), vertical: pattern.test(style.overflowY || style.overflow) };
+  }
+
+  function viewportOwned (element: HTMLElement) {
+    const { documentElement, body } = ownerDocument;
+    if (element === documentElement) return true;
+    if (element !== body) return false;
+    const rootStyle = ownerWindow!.getComputedStyle(documentElement);
+    const { horizontal, vertical } = scrollable(rootStyle);
+    return !horizontal && !vertical && !appliesContainment(rootStyle) && !appliesContainment(ownerWindow!.getComputedStyle(body));
+  }
+
   function clipping (cell: HTMLElement, bounds: DOMRect): Bounds | null {
     const clip = { left: Math.max(0, bounds.left), top: Math.max(0, bounds.top), right: Math.min(ownerWindow!.innerWidth, bounds.right), bottom: Math.min(ownerWindow!.innerHeight, bounds.bottom) };
     for (let ancestor = cell.parentElement; ancestor; ancestor = ancestor.parentElement) {
       if (!visible(ancestor)) return null;
-      const style = ownerWindow!.getComputedStyle(ancestor);
-      const horizontal = /auto|scroll|hidden|clip/.test(style.overflowX || style.overflow);
-      const vertical = /auto|scroll|hidden|clip/.test(style.overflowY || style.overflow);
-      if (!horizontal && !vertical) continue;
+      const { horizontal, vertical } = scrollable(ownerWindow!.getComputedStyle(ancestor));
+      if (!horizontal && !vertical || viewportOwned(ancestor)) continue;
       const rectangle = ancestor.getBoundingClientRect();
       const left = rectangle.left + ancestor.clientLeft;
       const top = rectangle.top + ancestor.clientTop;
@@ -98,6 +115,10 @@ export function createColumnPreview (root: HTMLElement, header: HTMLElement, sta
     Object.entries(properties).forEach(([property, value]) => target.style.setProperty(property, value, "important"));
   }
 
+  function withheld (name: string) {
+    return /^(id|style|is|name|form|autofocus|tabindex|contenteditable|draggable|href|src|srcset|srcdoc|action|formaction|data|poster)$/i.test(name) || /^on/i.test(name);
+  }
+
   function clone (source: Node): Node | null {
     if (source.nodeType === 3) return ownerDocument.createTextNode(source.textContent || "");
     if (source.nodeType !== 1) return null;
@@ -107,8 +128,8 @@ export function createColumnPreview (root: HTMLElement, header: HTMLElement, sta
     const name = element.localName.includes("-") ? "span" : element.localName;
     const copy = ownerDocument.createElementNS(element.namespaceURI, name) as HTMLElement | SVGElement;
     Array.from(element.attributes).forEach(attribute => {
-      if (/^(id|style|is|name|form|autofocus|tabindex|contenteditable|draggable|href|src|srcset|srcdoc|action|formaction|data|poster|xlink:href)$/i.test(attribute.name) || /^on/i.test(attribute.name)) return;
-      copy.setAttributeNS(attribute.namespaceURI, attribute.name, attribute.value);
+      if (withheld(attribute.name) || withheld(attribute.name.slice(attribute.name.lastIndexOf(":") + 1))) return;
+      copy.setAttributeNode(attribute.cloneNode() as Attr);
     });
     styles(element, copy);
     Array.from(element.childNodes).forEach(child => {

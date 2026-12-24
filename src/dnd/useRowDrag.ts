@@ -21,7 +21,12 @@ interface DriverOptions {
   onEnd: (event: DriverEvent) => void;
   onUnchoose: () => void;
 }
-type DriverConstructor = new (body: HTMLElement, options: DriverOptions) => Driver;
+interface DriverConstructor {
+  new (body: HTMLElement, options: DriverOptions): Driver;
+  dragged?: Node | null;
+  ghost?: Node | null;
+  clone?: Node | null;
+}
 
 interface Handle {
   cell: HTMLElement;
@@ -34,6 +39,35 @@ const rowOwners = new WeakMap<HTMLElement, object>();
 
 function valueOf<Value> (value: RowDragValue<Value> | undefined): Value | undefined {
   return typeof value === "function" ? (value as () => Value)() : value && typeof value === "object" && "value" in value ? value.value : value as Value | undefined;
+}
+
+function sameItems (left: readonly unknown[], right: readonly unknown[]) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function restoreOrder (root: HTMLElement, nodes: Node[]) {
+  const positions = new Map(nodes.map((node, index) => [node, index]));
+  const current = Array.from(root.childNodes).filter(node => positions.has(node));
+  const order = current.map(node => positions.get(node)!);
+  if (order.length === nodes.length && order.every((position, index) => !index || order[index - 1] < position)) return;
+  const tails: number[] = [];
+  const parents: number[] = [];
+  order.forEach((position, index) => {
+    let length = tails.findIndex(tail => order[tail] >= position);
+    if (length < 0) length = tails.length;
+    parents[index] = length ? tails[length - 1] : -1;
+    tails[length] = index;
+  });
+  const stable = new Set<Node>();
+  for (let index = tails[tails.length - 1]; index >= 0; index = parents[index]) stable.add(current[index]);
+  const { activeElement: active, body: page } = root.ownerDocument;
+  let previous: Node | null = null;
+  for (const node of nodes) {
+    const anchor: Node | null = previous ? previous.nextSibling : root.firstChild;
+    if (!stable.has(node) && anchor !== node) root.insertBefore(node, anchor);
+    previous = node;
+  }
+  if (active !== page && root.contains(active) && root.ownerDocument.activeElement === page) (active as HTMLElement).focus({ preventScroll: true });
 }
 
 export function useRowDrag<Row extends object = Record<string, any>> (
@@ -62,11 +96,17 @@ export function useRowDrag<Row extends object = Record<string, any>> (
   let rendered: { table: RowDragTable<Row>; body: HTMLElement; rows: Row[]; ids: RowDragId[]; main: HTMLElement[] } | null = null;
   let observedTable: RowDragTable<Row> | null | undefined;
   let stopRenderObservation: (() => void) | undefined;
+  let stopGestureObservation: (() => void) | undefined;
+  let stalePick = false;
+  let focusedRow: { table: RowDragTable<Row>; id: RowDragId; stop: () => void } | null = null;
+  let awaitedMove: { table: RowDragTable<Row>; previous: RowDragId[]; ids: RowDragId[]; newIndex: number; sorted: boolean } | null = null;
   let proposalRevision = 0;
+  let renderRevision = 0;
   let transaction: {
     driver: Driver;
     body: HTMLElement;
     nodes: Node[];
+    renderRevision: number;
     main: HTMLElement[];
     rows: Row[];
     ids: RowDragId[];
@@ -88,18 +128,23 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     }) : [];
   }
 
-  function context () {
+  function available () {
     const table = tableRef.value;
     const props = table?.$props || table;
     const rows = props?.data;
     const sort = table ? sortSnapshot(table) : [];
-    if (!table || !props || props.apiMode !== false || props.dataManager || !Array.isArray(rows) ||
+    return !table || !props || props.apiMode !== false || props.dataManager || !Array.isArray(rows) ||
       valueOf(options.disabled) || valueOf(options.loading) || table.loading || table.isLoading ||
       table.bodySpansActive || table.tableContext?.bodySpansActive ||
-      sort.length && valueOf(options.sortedRowDrag) !== "manual-on-drop" ||
-      !Array.isArray(table.tableData) || table.tableData.length !== rows.length ||
+      sort.length && valueOf(options.sortedRowDrag) !== "manual-on-drop" ? null : { table, rows: rows as unknown[], trackBy: props.trackBy || "id", sort };
+  }
+
+  function context () {
+    const current = available();
+    if (!current) return null;
+    const { table, rows, trackBy, sort } = current;
+    if (!Array.isArray(table.tableData) || table.tableData.length !== rows.length ||
       rows.some((row, index) => !row || typeof row !== "object" || toRaw(row) !== toRaw(table.tableData![index]))) return null;
-    const trackBy = props.trackBy || "id";
     const ids = rows.map(row => (row as Record<string, unknown>)[trackBy]);
     if (ids.some(id => typeof id !== "string" && (typeof id !== "number" || !Number.isFinite(id))) || new Set(ids).size !== ids.length) return null;
     return { table, rows: rows as Row[], ids: ids as RowDragId[], sort };
@@ -142,7 +187,8 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     if (!table) return;
     let rendering: { rows: Row[]; ids: RowDragId[] } | null = null;
     const before = () => {
-      clearDecoration();
+      renderRevision++;
+      clearHandles();
       const rows = table.tableData;
       const trackBy = (table.$props || table).trackBy || "id";
       rendering = Array.isArray(rows) ? { rows: rows.slice(), ids: rows.map(row => (row as Record<string, RowDragId>)[trackBy]) } : null;
@@ -194,13 +240,23 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     }
   }
 
+  function discardClones (root: HTMLElement) {
+    [constructor?.ghost, constructor?.clone].forEach(node => {
+      if (node && node !== constructor?.dragged && node.parentNode === root) root.removeChild(node);
+    });
+  }
+
   function restore () {
+    stopGestureObservation?.();
+    stopGestureObservation = undefined;
     const previous = transaction;
     transaction = null;
     if (!previous) return;
     previous.gesture.stop();
-    Array.from(previous.body.childNodes).forEach(node => { if (!previous.nodes.includes(node)) previous.body.removeChild(node); });
-    previous.nodes.forEach(node => previous.body.appendChild(node));
+    discardClones(previous.body);
+    const owned = new Set<Node>(previous.renderRevision === renderRevision ? previous.main : []);
+    if (owned.size) mainRows(previous.body).forEach(node => { if (!owned.has(node)) previous.body.removeChild(node); });
+    restoreOrder(previous.body, previous.nodes.filter(node => node.parentNode === previous.body || owned.has(node)));
   }
 
   function destroyDriver () {
@@ -211,6 +267,7 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     driver = undefined;
     driverLifecycle = undefined;
     restore();
+    if (previous && body) discardClones(body);
     try { destroyDragDriver(previous, lifecycle?.document); } finally { lifecycle?.stop(); }
   }
 
@@ -220,11 +277,59 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     schedule();
   }
 
-  function clearDecoration () {
+  function forgetFocus () {
+    focusedRow?.stop();
+    focusedRow = null;
+  }
+
+  function rememberFocus () {
+    const handle = handles.find(({ button }) => button === button.ownerDocument.activeElement);
+    const position = handle && rendered ? rendered.main.indexOf(handle.cell.parentElement!) : -1;
+    if (!handle || !rendered || position < 0) return;
+    forgetFocus();
+    const ownerDocument = handle.button.ownerDocument;
+    const events = ["focusin", "pointerdown"];
+    events.forEach(name => ownerDocument.addEventListener(name, forgetFocus, true));
+    focusedRow = { table: rendered.table, id: rendered.ids[position], stop: () => events.forEach(name => ownerDocument.removeEventListener(name, forgetFocus, true)) };
+  }
+
+  function focusRow (row: HTMLElement | undefined, preventScroll = false) {
+    const button = handles.find(candidate => candidate.cell.parentElement === row)?.button;
+    const active = button?.ownerDocument.activeElement;
+    if (!button || active && active !== button.ownerDocument.body && !handles.some(candidate => candidate.button === active)) return;
+    button.focus({ preventScroll });
+  }
+
+  function restoreFocus (current: NonNullable<ReturnType<typeof mappedRows>>) {
+    const previous = focusedRow;
+    if (!previous) return;
+    forgetFocus();
+    if (previous.table === current.table) focusRow(current.main[current.ids.indexOf(previous.id)], true);
+  }
+
+  function clearHandles () {
+    rememberFocus();
     handles.forEach(releaseHandle);
     handles = [];
+  }
+
+  function clearDecoration () {
+    clearHandles();
     live?.remove();
     live = null;
+  }
+
+  function announceMove (newIndex: number, total: number) {
+    if (live) live.textContent = `Row moved to position ${newIndex + 1} of ${total}.`;
+    awaitedMove = null;
+  }
+
+  function settleAwaitedMove () {
+    const expected = awaitedMove;
+    const current = expected && mappedRows();
+    if (!expected || !current) return;
+    if (expected.table === current.table && sameItems(current.ids, expected.ids) && !(expected.sorted && current.sort.length)) announceMove(expected.newIndex, current.rows.length);
+    else if (expected.table !== current.table || !sameItems(current.ids, expected.previous)) awaitedMove = null;
   }
 
   function releaseHandle ({ cell, button, children, removeListeners }: Handle) {
@@ -258,11 +363,13 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     const ids = current.ids.slice();
     ids.splice(newIndex, 0, ids.splice(oldIndex, 1)[0]);
     const revision = ++proposalRevision;
-    if (current.sort.length) {
-      callbackError = null;
-      publishError();
-    }
+    awaitedMove = null;
     options.onReorder({ rows, row, id: current.ids[oldIndex], oldIndex, newIndex, ...(current.sort.length ? { nextSortOrder: [] as [] } : {}) });
+    callbackError = null;
+    publishError();
+    if (revision === proposalRevision && (focus || current.sort.length)) {
+      awaitedMove = { table: current.table, previous: current.ids, ids, newIndex, sorted: current.sort.length > 0 };
+    }
     if (current.sort.length) void nextTick(() => {
       if (disposed || revision !== proposalRevision || tableRef.value !== current.table) return;
       const props = current.table.$props || current.table;
@@ -277,14 +384,15 @@ export function useRowDrag<Row extends object = Record<string, any>> (
         const after = mappedRows();
         if (!after) return;
         decorate();
-        if (focus) handles.find(candidate => candidate.cell.parentElement === after.main[newIndex])?.button.focus();
-        if (live) live.textContent = `Row moved to position ${newIndex + 1} of ${proposedRows.length}.`;
+        if (focus) focusRow(after.main[newIndex]);
+        announceMove(newIndex, proposedRows.length);
         return;
       }
       const unchanged = Array.isArray(source) && Array.isArray(displayed) && source.length === originalRows.length && displayed.length === originalRows.length &&
         source.every((record, index) => toRaw(record) === toRaw(originalRows[index]) && toRaw(displayed[index]) === toRaw(originalRows[index]) && record[trackBy] === current.ids[index]) &&
         sort.length === current.sort.length && sort.every((value, index) => value === current.sort[index]);
       if (!unchanged) {
+        awaitedMove = null;
         callbackError = new Error("Sorted row dragging requires accepting event.rows and event.nextSortOrder together in one atomic owner update. The owner applied a partial or different update; no rollback was attempted.");
         publishError();
       }
@@ -345,8 +453,9 @@ export function useRowDrag<Row extends object = Record<string, any>> (
             decorate();
             const position = after?.ids.indexOf(id) ?? -1;
             if (position < 0) return;
-            handles.find(candidate => candidate.cell.parentElement === after!.main[position])?.button.focus();
-            if (live) live.textContent = position === newIndex ? `Row moved to position ${position + 1} of ${after!.rows.length}.` : "Row order unchanged.";
+            focusRow(after!.main[position]);
+            if (position === newIndex) announceMove(position, after!.rows.length);
+            else if (live) live.textContent = "Row order unchanged.";
           });
         };
         cell.appendChild(button);
@@ -363,6 +472,7 @@ export function useRowDrag<Row extends object = Record<string, any>> (
       }
       handle.button.disabled = !canPick(current.rows, index);
     });
+    restoreFocus(current);
   }
 
   function bind () {
@@ -388,10 +498,12 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     if (!mappedRows()) {
       cancel();
       destroyDriver();
-      if (!context()) clearDecoration();
+      if (!context()) clearHandles();
       return;
     }
+    stalePick = false;
     decorate();
+    settleAwaitedMove();
     if (driver) { ready.value = true; return; }
     if (!constructor) {
       if (!pending && retryDriver) {
@@ -430,20 +542,24 @@ export function useRowDrag<Row extends object = Record<string, any>> (
         const current = mappedRows();
         const handle = event.target instanceof Element ? event.target.closest(".vuetable-drag-handle") : null;
         const rejected = !valid() || !current || handle?.parentElement?.parentElement !== item || !canPick(current.rows, current.main.indexOf(item));
-        if (!rejected) captureDragSource(driver!, item, event);
+        if (!rejected) {
+          captureDragSource(driver!, item, event);
+          observeGesture();
+        }
         return rejected;
       },
       onChoose: ({ item, originalEvent }) => {
-        if (!valid()) return;
+        if (!valid() || stalePick) return;
         const current = mappedRows();
         if (!current || !canPick(current.rows, current.main.indexOf(item))) return;
+        if (!stopGestureObservation) observeGesture();
         const bounds = item.getBoundingClientRect();
         const source = { top: bounds.top, bottom: bounds.bottom, pointerY: bounds.top };
         const geometry = Array.from(body!.children).filter(node => node.tagName === "TR").map(node => {
           const bounds = node.getBoundingClientRect();
           return { node, height: bounds.bottom - bounds.top };
         });
-        transaction = { driver: driver!, body: body!, nodes: Array.from(body!.childNodes), main: current.main, rows: current.rows.slice(), ids: current.ids, sort: current.sort, item,
+        transaction = { driver: driver!, body: body!, nodes: Array.from(body!.childNodes), renderRevision, main: current.main, rows: current.rows.slice(), ids: current.ids, sort: current.sort, item,
           gesture: trackInsertion(item, (point, target) => transaction ? insertionCandidate(transaction.body, transaction.main, item, "row", point, target, source) : null, cancel,
             { initialEvent: originalEvent, start: point => { source.pointerY = point?.y ?? source.top; }, valid: () => geometry.every(({ node, height }) => {
               const bounds = node.getBoundingClientRect();
@@ -462,14 +578,12 @@ export function useRowDrag<Row extends object = Record<string, any>> (
         const previous = transaction;
         try {
           releaseDragSource(previous.driver);
-          const ordered = mainRows(previous.body);
           const oldIndex = previous.main.indexOf(item);
           const newIndex = previous.gesture.finish(originalEvent);
           const matches = (current: ReturnType<typeof context>) => current && valid() && body === previous.body && body === findBody() &&
             current.sort.length === previous.sort.length && current.sort.every((value, index) => value === previous.sort[index]) &&
             current.rows.length === previous.rows.length && current.rows.every((row, index) => row === previous.rows[index] && current.ids[index] === previous.ids[index]);
-          const accepted = item === previous.item && matches(context()) &&
-            ordered.length === previous.main.length && ordered.every((node, index) => node === previous.main[index]);
+          const accepted = item === previous.item && matches(context()) && sameItems(Array.from(previous.body.childNodes), previous.nodes);
           restore();
           const current = mappedRows();
           if (accepted && current && matches(current) && newIndex !== null) notify(current, oldIndex, newIndex);
@@ -498,14 +612,7 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     schedule();
   }
 
-  const invalidate = () => {
-    retryDriver = true;
-    cancel();
-    ready.value = false;
-    schedule();
-  };
-  watch(() => tableRef.value, () => { cancel(); destroyDriver(); clearDecoration(); releaseBody(); bindEvents(null); body = null; observeRender(); schedule(); }, { flush: "sync" });
-  watch(() => {
+  function gestureState () {
     const table = tableRef.value;
     const props = table?.$props || table;
     const rows = props?.data;
@@ -513,7 +620,52 @@ export function useRowDrag<Row extends object = Record<string, any>> (
       table?.order, table?.currentPage, table?.visibleDetailRows, table?.bodyRevision, table?.loading, table?.isLoading,
       table?.bodySpansActive, table?.tableContext?.bodySpansActive, valueOf(options.sortedRowDrag),
       valueOf(options.disabled), valueOf(options.loading), Array.isArray(rows) ? rows.map((row, index) => options.canDrag?.(row, index)) : null];
-  }, invalidate, { deep: true, flush: "sync" });
+  }
+
+  function observeGesture () {
+    stopGestureObservation?.();
+    stalePick = false;
+    const stop = watch(gestureState, () => {
+      stop();
+      stopGestureObservation = undefined;
+      stalePick = true;
+      retryDriver = true;
+      cancel();
+      ready.value = false;
+      schedule();
+    }, { deep: true, flush: "sync" });
+    stopGestureObservation = stop;
+  }
+
+  watch(() => tableRef.value, () => {
+    cancel();
+    destroyDriver();
+    clearDecoration();
+    forgetFocus();
+    awaitedMove = null;
+    releaseBody();
+    bindEvents(null);
+    body = null;
+    observeRender();
+    schedule();
+  }, { flush: "sync" });
+  watch(() => !!available(), enabled => {
+    retryDriver = true;
+    cancel();
+    if (!enabled) ready.value = false;
+    schedule();
+  }, { flush: "sync" });
+  watch(() => {
+    const table = tableRef.value;
+    const props = table?.$props || table;
+    const rows = props?.data;
+    const trackBy = props?.trackBy || "id";
+    return [table?.tableData, table?.currentPage, table?.bodyRevision, table ? sortSnapshot(table) : null,
+      Array.isArray(rows) ? rows.map((row, index) => [row?.[trackBy], options.canDrag?.(row, index)]) : null];
+  }, () => {
+    retryDriver = true;
+    schedule();
+  });
   onMounted(() => { mounted = true; observeRender(); schedule(); });
   onBeforeUpdate(cancel);
   onUpdated(schedule);
@@ -523,6 +675,8 @@ export function useRowDrag<Row extends object = Record<string, any>> (
     cancel();
     destroyDriver();
     clearDecoration();
+    forgetFocus();
+    awaitedMove = null;
     releaseBody();
     bindEvents(null);
     body = null;

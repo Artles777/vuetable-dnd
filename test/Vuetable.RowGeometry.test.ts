@@ -127,6 +127,38 @@ describe("row translated-edge geometry", () => {
     expect(state.onReorder.mock.calls[0][0]).toMatchObject({ oldIndex: 2, newIndex: 1 });
   });
 
+  it.each([
+    { source: 0, scroll: -80, clientY: 10, newIndex: 2, marker: "40px" },
+    { source: 0, scroll: -80, clientY: 5, newIndex: 2, marker: "40px" },
+    { source: 4, scroll: 80, clientY: 170, newIndex: 2, marker: "160px" },
+    { source: 4, scroll: 80, clientY: 175, newIndex: 2, marker: "160px" },
+    { source: 2, scroll: -40, clientY: 50, newIndex: null, marker: null }
+  ])("follows the scrolled source instead of the pickup pointer ($source, $scroll, $clientY)", async ({ source, scroll, clientY, newIndex, marker }) => {
+    const state = await fixture([40, 40, 40, 40, 40]);
+    const item = state.choose(source, 10);
+    state.boxes.forEach((bounds, row) => state.boxes.set(row, rectangle(bounds.top + scroll, bounds.height)));
+    vi.mocked(state.body.getBoundingClientRect).mockReturnValue(rectangle(scroll, 200));
+    state.dispatch("mousemove", clientY);
+    expect(state.marker()?.style.display).toBe(marker ? "block" : "none");
+    if (marker) expect(state.marker()?.style.top).toBe(marker);
+    state.dispatch("mouseup", clientY);
+    state.driver.options.onEnd({ item });
+    if (newIndex === null) expect(state.onReorder).not.toHaveBeenCalled();
+    else expect(state.onReorder.mock.calls[0][0]).toMatchObject({ oldIndex: source, newIndex });
+  });
+
+  it("keeps variable heights and detail blocks when the page scrolls during a drag", async () => {
+    const state = await fixture([40, 80, 40], true);
+    const item = state.choose(0, 30);
+    state.boxes.forEach((bounds, row) => state.boxes.set(row, rectangle(bounds.top - 150, bounds.height)));
+    vi.mocked(state.body.getBoundingClientRect).mockReturnValue(rectangle(-150, 280));
+    state.dispatch("mousemove", 40);
+    expect(state.marker()?.style.top).toBe("130px");
+    state.dispatch("mouseup", 40);
+    state.driver.options.onEnd({ item });
+    expect(state.onReorder.mock.calls[0][0]).toMatchObject({ oldIndex: 0, newIndex: 2 });
+  });
+
   it.each(["outside", "nested", "detail", "blank", "clipped"])("rejects a %s release instead of committing the last hover", async obstacle => {
     const state = await fixture([40, 40, 40], obstacle === "detail");
     const item = state.choose(0, 10);
@@ -199,5 +231,33 @@ describe("row translated-edge geometry", () => {
     expect(main.map(row => row.text())).toEqual([expect.stringContaining("row-2"), expect.stringContaining("row-3"), expect.stringContaining("row-1")]);
     expect(main[1].element.nextElementSibling?.textContent).toBe("detail-3");
     expect(main[2].element.nextElementSibling?.textContent).toBe("detail-1");
+  });
+
+  it.each((["documentElement", "body"] as const).flatMap(owner => [
+    { property: "containerType", value: "inline-size", clipped: true },
+    { property: "containerType", value: "size", clipped: true },
+    { property: "contentVisibility", value: "auto", clipped: true },
+    { property: "containerType", value: "normal", clipped: false },
+    { property: "containerType", value: "scroll-state", clipped: false }
+  ].map(scenario => ({ owner, ...scenario }))))("DND-REV-001 decides whether the page body clips insertion from $property $value on $owner", async ({ owner, property, value, clipped }) => {
+    const state = await fixture([40, 40, 40]);
+    const native = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation(element => {
+      const style = native(element);
+      if (element === document[owner]) Object.defineProperty(style, property, { configurable: true, value });
+      return style;
+    });
+    vi.spyOn(document.body, "getBoundingClientRect").mockReturnValue(rectangle(0, 85));
+    document.body.style.overflow = "auto";
+    try {
+      const item = state.choose(0, 10);
+      state.dispatch("mousemove", 80);
+      expect(state.marker()?.style.display).toBe("block");
+      state.dispatch("mousemove", 110);
+      expect(state.marker()?.style.display).toBe(clipped ? "none" : "block");
+      state.dispatch("mouseup", 110);
+      state.driver.options.onEnd({ item });
+      expect(state.onReorder).toHaveBeenCalledTimes(clipped ? 0 : 1);
+    } finally { document.body.removeAttribute("style"); }
   });
 });

@@ -14,7 +14,7 @@ describe("optional DnD package contract", () => {
   });
   it("publishes portable, selectable and deterministic DnD entries", () => {
     expect(packageJson.name).toBe("vuetable-dnd");
-    expect(packageJson.version).toBe("1.0.0");
+    expect(packageJson.version).toBe("1.0.1");
     for (const [entry, stem] of [[".", "dnd"], ["./vue2", "vue2-dnd"], ["./vue3", "vue3-dnd"]]) {
       expect(packageJson.exports[entry as keyof typeof packageJson.exports]).toEqual({
         types: "./dist/dnd.d.ts", import: `./dist/${stem}.js`, require: `./dist/${stem === "dnd" ? "dnd-selector" : stem}.cjs`

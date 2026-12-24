@@ -195,14 +195,16 @@ describe("optional controlled row dragging", () => {
     const state = await fixture();
     const item = choose(state);
     aim(state, 2);
-    const append = state.body.appendChild.bind(state.body);
-    const hook = vi.spyOn(state.body, "appendChild").mockImplementation(node => {
-      const restored = append(node);
-      if (node === item) toRaw(state.rows.value[0]).id = 9;
-      return restored;
+    const marker = document.querySelector(".vuetable-dnd-insertion-marker")!;
+    const cleanup = vi.spyOn(marker, "remove").mockImplementation(() => {
+      marker.parentNode?.removeChild(marker);
+      toRaw(state.rows.value[0]).id = 9;
     });
+    expect(state.rows.value[0].id).toBe(1);
     state.driver.options.onEnd({ item });
-    hook.mockRestore();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(state.rows.value[0].id).toBe(9);
+    expect(state.driver.destroy).not.toHaveBeenCalled();
     expect(state.onReorder).not.toHaveBeenCalled();
   });
 

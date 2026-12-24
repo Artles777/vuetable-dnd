@@ -710,13 +710,16 @@ describe("bounded column dragging with controlled or internal order", () => {
   it.each(["left", "right"])("keeps sorting on headings, not grips, on the %s", async position => {
     const state = await fixture([{ name: "first", sortField: "first" }, { name: "second", sortField: "second" }], { css: { columnDragPosition: position } });
     const cell = state.cells()[0];
-    cell.querySelector<HTMLButtonElement>("button")!.click();
+    const grip = cell.querySelector<HTMLButtonElement>(".vuetable-column-drag-handle")!;
+    expect(cell.querySelector(".vuetable-sort-button")).not.toBe(grip);
+    expect(state.table.value.sortOrder).toEqual([]);
+    grip.click();
     expect(state.table.value.sortOrder).toEqual([]);
     cell.click();
     await flushPromises();
     expect(state.table.value.sortOrder[0]).toMatchObject({ field: "first", direction: "asc" });
     const before = JSON.stringify(state.table.value.sortOrder);
-    cell.querySelector<HTMLButtonElement>("button")!.click();
+    cell.querySelector<HTMLButtonElement>(".vuetable-column-drag-handle")!.click();
     expect(JSON.stringify(state.table.value.sortOrder)).toBe(before);
     expect(state.controller.move(0, 1)).toBe(true);
     expect(JSON.stringify(state.table.value.sortOrder)).toBe(before);
@@ -977,13 +980,16 @@ describe("bounded column dragging with controlled or internal order", () => {
     const original = Array.from(state.header().childNodes);
     const { item, driver } = choose(state);
     aim(state, 1);
-    const append = state.header().appendChild.bind(state.header());
-    const restoreHook = vi.spyOn(state.header(), "appendChild").mockImplementation(node => {
-      const restored = append(node);
-      if (node === original[0]) (toRaw(state.fields.value[0]) as any).title = "Changed during rollback";
-      return restored;
+    const anchor = original.at(-1)!;
+    expect(state.cells()).not.toContain(anchor);
+    state.header().insertBefore(anchor, original[0]);
+    const insert = state.header().insertBefore.bind(state.header());
+    const restoreHook = vi.spyOn(state.header(), "insertBefore").mockImplementation((node, reference) => {
+      (toRaw(state.fields.value[0]) as any).title = "Changed during rollback";
+      return insert(node, reference) as any;
     });
     driver.options.onEnd({ item });
+    expect(restoreHook).toHaveBeenCalled();
     restoreHook.mockRestore();
     expect(Array.from(state.header().childNodes)).toEqual(original);
     expect(state.onReorder).not.toHaveBeenCalled();
