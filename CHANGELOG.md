@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.2 — 2026-12-25
+
+- Support column dragging in tables that show the filter row added in
+  `vuetable-next` 1.6.0. Drag handles stay on the real column headers, including
+  with grouped and fixed headers. Version 1.0.1 turned column dragging off as
+  soon as that row appeared.
+- Show the filter cell in the column preview and accept drops over the filter
+  row. A guard keeps the browser from dropping dragged header text into a filter
+  input.
+- Keep rejecting custom header rows and malformed filter rows, for example with
+  missing cells, spans or extra rows. Column dragging stays off and `error`
+  reports the reason.
+- Row dragging is unchanged: it is unavailable while a filter hides rows, because
+  the displayed rows must match the source array.
+- Public exports, options and peer dependency ranges are unchanged.
+  `vuetable-next` 1.3.0 and newer remain supported.
+
 ## 1.0.1 — 2026-12-24
 
 - Fix row and column drop geometry and preview clipping when the document or a

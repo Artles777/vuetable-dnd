@@ -43,6 +43,20 @@ function visibleBounds (element: HTMLElement) {
   return bounds.right > bounds.left && bounds.bottom > bounds.top ? bounds : null;
 }
 
+export function columnFilterRow (header: HTMLElement, columnCount: number): HTMLElement | null {
+  const row = header.nextElementSibling as HTMLElement | null;
+  if (!row || row.nextElementSibling || row.tagName !== "TR" || header.parentElement?.tagName !== "THEAD" ||
+    !row.classList.contains("vuetable-filter-row") || header.classList.contains("vuetable-filter-row")) return null;
+  const isGutter = (cell: Element) => cell.classList.contains("vuetable-th-gutter");
+  const members = Array.from(row.children) as HTMLTableCellElement[];
+  const gutters = members.filter(isGutter);
+  if (gutters.length > 1 || gutters.length !== Array.from(header.children).filter(isGutter).length ||
+    gutters.some(cell => cell.tagName !== "TH" || cell !== row.lastElementChild || cell.colSpan !== 1 || cell.rowSpan !== 1)) return null;
+  const filters = members.filter(cell => !isGutter(cell));
+  return filters.length === columnCount && filters.every(cell => cell.tagName === "TD" && cell.classList.contains("vuetable-filter-cell") &&
+    cell.colSpan === 1 && cell.rowSpan === 1) ? row : null;
+}
+
 export function columnInsertionCandidate (root: HTMLElement, header: HTMLElement, cells: HTMLElement[], item: HTMLElement, point: Point, target: Element | null,
   source: { left: number; right: number; pointerX: number; firstIndex: number; lastIndex: number }): (Candidate & { related: number }) | null {
   if (!root.isConnected || !header.isConnected || !target || !root.contains(target)) return null;
@@ -53,7 +67,8 @@ export function columnInsertionCandidate (root: HTMLElement, header: HTMLElement
   const row = cell?.parentElement;
   const section = row?.parentElement;
   if (!cell || !row || !section || section.parentElement !== targetTable || row.tagName !== "TR" || cell.classList.contains("vuetable-th-gutter")) return null;
-  if (row !== header && !(section.matches("tbody.vuetable-body") && row.hasAttribute("item-index") && !row.matches(".blank-row, .vuetable-detail-row")) && section.tagName !== "TFOOT") return null;
+  if (row !== header && row !== columnFilterRow(header, cells.length) &&
+    !(section.matches("tbody.vuetable-body") && row.hasAttribute("item-index") && !row.matches(".blank-row, .vuetable-detail-row")) && section.tagName !== "TFOOT") return null;
   const columns = Array.from(row.children).filter(element => element.matches("th, td") && !element.classList.contains("vuetable-th-gutter") &&
     !(row === header && !cells.includes(element as HTMLElement) && element.classList.contains("vuetable-column-drag-fallback")) &&
     element.ownerDocument.defaultView!.getComputedStyle(element).display !== "none") as HTMLTableCellElement[];
@@ -197,6 +212,14 @@ export function trackInsertion (item: HTMLElement, candidateAt: (point: Point, t
     return false;
   }
 
+  function guardFilterDrop (event: Event, target: Element | null) {
+    const row = target?.closest("tr.vuetable-filter-row");
+    if (!row || row.parentElement !== item.parentElement?.parentElement || !["dragover", "drop"].includes(event.type) || !event.cancelable) return;
+    event.preventDefault();
+    const transfer = (event as DragEvent).dataTransfer;
+    if (!candidate && event.type === "dragover" && transfer) transfer.dropEffect = "none";
+  }
+
   function update (event: Event) {
     if (!ownsEvent(event) || initiatingTouch && !coordinates(event)) return;
     if (!validate()) return;
@@ -210,6 +233,7 @@ export function trackInsertion (item: HTMLElement, candidateAt: (point: Point, t
       : event.target instanceof Element ? event.target : null;
     candidate = point ? candidateAt(point, target) : null;
     if (candidate && feedback?.acceptDragover && event.type === "dragover" && event.cancelable) event.preventDefault();
+    if (feedback?.acceptDragover) guardFilterDrop(event, target);
     feedback?.candidate?.(!!candidate);
     released = releases.includes(event.type);
     marker.style.display = candidate ? "block" : "none";

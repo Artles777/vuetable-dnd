@@ -1,6 +1,6 @@
 import { isVue2, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdated, readonly, ref, toRaw, watch } from "vue-demi";
 import { captureDragSource, chooseDragSource, destroyDragDriver, onDriverDestroy, releaseDragSource } from "./driverLifecycle";
-import { columnInsertionCandidate, trackInsertion } from "./insertionGesture";
+import { columnFilterRow, columnInsertionCandidate, trackInsertion } from "./insertionGesture";
 import { decorateHandleContent } from "./handleContent";
 import { createColumnPreview } from "./columnPreview";
 import { mountHandleComponent, resolveHandleComponent } from "./handleIcon";
@@ -203,9 +203,12 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
     if (!head) return null;
     const rows = Array.from(head.children);
     const hasGroups = !!table.tableContext?.tableLayout?.groups?.length;
-    if (rows.length !== (hasGroups ? 2 : 1) || rows.some(row => row.tagName !== "TR") ||
+    const target = rows[hasGroups ? 1 : 0] as HTMLElement | undefined;
+    if (!target || target.classList.contains("vuetable-filter-row")) return null;
+    const filterRow = columnFilterRow(target, leafCells(target).length);
+    if (rows.length !== (hasGroups ? 2 : 1) + (filterRow ? 1 : 0) || rows.some(row => row.tagName !== "TR") ||
       hasGroups && !rows[0].classList.contains("vuetable-header-groups")) return null;
-    return rows[rows.length - 1] as HTMLElement;
+    return target;
   }
 
   function leafCells (target: HTMLElement) {
@@ -702,7 +705,7 @@ export function useColumnDrag<Field extends ColumnDragField = ColumnDragField> (
         if (!current || !permitted(current, index, index)) return;
         eventRoot?.dispatchEvent(new CustomEvent("vuetable-dnd-start", { detail: { kind: "column" } }));
         rememberFocus();
-        const preview = createColumnPreview(current.table.$el as HTMLElement, item);
+        const preview = createColumnPreview(current.table.$el as HTMLElement, item, undefined, () => columnFilterRow(current.header, current.cells.length));
         const sourceBounds = item.getBoundingClientRect();
         const segment = current.entries.filter(entry => entry.movable && entry.segment === current.entries[index].segment);
         const source = { left: sourceBounds.left, right: sourceBounds.right, pointerX: sourceBounds.left,

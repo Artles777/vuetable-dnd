@@ -10,7 +10,7 @@ import { verifySharedPureModules } from "./shared-pure-modules.mjs";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 assert.equal(pkg.name, "vuetable-dnd");
-assert.equal(pkg.version, "1.0.1");
+assert.equal(pkg.version, "1.0.2");
 assert.equal(pkg.peerDependencies["vuetable-next"], "^1.3.0");
 const packed = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], { cwd: root, encoding: "utf8" }));
 assert.ok(packed[0].files.some(file => file.path === "CHANGELOG.md"), "Published package is missing CHANGELOG.md");

@@ -5,7 +5,7 @@ function appliesContainment ({ contain, containerType, contentVisibility }: CSSS
   return !!contain && contain !== "none" || /\bsize\b/.test(containerType || "") || !!contentVisibility && contentVisibility !== "visible";
 }
 
-export function createColumnPreview (root: HTMLElement, header: HTMLElement, startPoint?: Point) {
+export function createColumnPreview (root: HTMLElement, header: HTMLElement, startPoint?: Point, resolveFilterRow?: () => HTMLElement | null) {
   const ownerDocument = root.ownerDocument;
   const ownerWindow = ownerDocument.defaultView;
   let overlay: HTMLDivElement | null = null;
@@ -42,11 +42,14 @@ export function createColumnPreview (root: HTMLElement, header: HTMLElement, sta
 
   function column () {
     const row = header.parentElement;
-    if (!row || row.parentElement?.tagName !== "THEAD" || row !== row.parentElement.lastElementChild || !tables().includes(header.closest("table")!)) return [];
+    const filterRow = resolveFilterRow?.() || null;
+    if (!row || row.parentElement?.tagName !== "THEAD" || (filterRow || row) !== row.parentElement.lastElementChild || !tables().includes(header.closest("table")!)) return [];
     const headers = cells(row);
     const index = headers.indexOf(header as HTMLTableCellElement);
     if (index < 0 || headers.slice(0, index + 1).some(cell => cell.colSpan !== 1 || cell.rowSpan !== 1)) return [];
     const selected = [header];
+    const filterCell = filterRow && cells(filterRow)[index];
+    if (filterCell) selected.push(filterCell);
     tables().forEach(table => {
       Array.from(table.children).filter(section => section.matches("tbody.vuetable-body, tfoot")).forEach(section => {
         const rows = Array.from(section.children).filter(element => element.tagName === "TR");
